@@ -16,8 +16,10 @@ struct EditorView: View {
     @GestureState private var gestureOffset: CGSize = .zero
 
     @State private var availableSize: CGSize = .zero
-    @State private var shareImage: UIImage?
-    @State private var isSharing = false
+    @State private var shareItem: ShareItem?
+    @State private var isSaving = false
+    @State private var saveOutcome: SaveOutcome?
+    @State private var showSaveOutcome = false
 
     private var totalScale: CGFloat { max(1, steadyScale * gestureScale) }
     private var totalOffset: CGSize {
@@ -31,18 +33,22 @@ struct EditorView: View {
             controls
         }
         .background(Color(.systemBackground))
+        .onChange(of: aspect) { _, _ in recenter() }
         .toolbar {
             ToolbarItem(placement: .topBarLeading) {
                 Button("New Photo", systemImage: "chevron.backward", action: onNewPhoto)
             }
             ToolbarItem(placement: .topBarTrailing) {
-                Button("Export", systemImage: "square.and.arrow.up", action: exportImage)
+                Button("Share", systemImage: "square.and.arrow.up", action: exportImage)
             }
         }
-        .sheet(isPresented: $isSharing) {
-            if let shareImage {
-                ShareSheet(items: [shareImage])
-            }
+        .sheet(item: $shareItem) { item in
+            ShareSheet(items: [item.image])
+        }
+        .alert(saveOutcome?.title ?? "", isPresented: $showSaveOutcome, presenting: saveOutcome) { _ in
+            Button("OK", role: .cancel) {}
+        } message: { outcome in
+            Text(outcome.message)
         }
     }
 
@@ -81,41 +87,69 @@ struct EditorView: View {
     }
 
     private var controls: some View {
-        VStack(spacing: 14) {
-            labeledPicker("Crop") {
-                Picker("Crop", selection: $aspect) {
-                    ForEach(CropAspect.allCases) { Text($0.label).tag($0) }
+        VStack(spacing: 16) {
+            HStack(spacing: 12) {
+                menuSelector(title: "Crop", value: aspect.label) {
+                    Picker("Crop", selection: $aspect) {
+                        ForEach(CropAspect.allCases) { Text($0.label).tag($0) }
+                    }
                 }
-                .pickerStyle(.segmented)
-                .onChange(of: aspect) { _, _ in recenter() }
+                menuSelector(title: "Grid", value: gridSize.label) {
+                    Picker("Grid", selection: $gridSize) {
+                        ForEach(GridSize.allCases) { Text($0.label).tag($0) }
+                    }
+                }
+                menuSelector(title: "Lines", value: lineColor.label) {
+                    Picker("Lines", selection: $lineColor) {
+                        ForEach(LineColor.allCases) { Text($0.label).tag($0) }
+                    }
+                }
             }
 
-            labeledPicker("Grid") {
-                Picker("Grid", selection: $gridSize) {
-                    ForEach(GridSize.allCases) { Text($0.label).tag($0) }
-                }
-                .pickerStyle(.segmented)
+            Button(action: save) {
+                Label(isSaving ? "Saving…" : "Save to Photos",
+                      systemImage: "square.and.arrow.down")
+                    .font(.headline)
+                    .frame(maxWidth: .infinity)
             }
-
-            labeledPicker("Lines") {
-                Picker("Lines", selection: $lineColor) {
-                    ForEach(LineColor.allCases) { Text($0.label).tag($0) }
-                }
-                .pickerStyle(.segmented)
-            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+            .disabled(isSaving)
         }
         .padding()
         .background(.bar)
     }
 
-    private func labeledPicker<Content: View>(_ title: String,
-                                              @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(title.uppercased())
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(.secondary)
+    /// A compact pull-down button showing a field title and its current value.
+    private func menuSelector<Content: View>(title: String,
+                                             value: String,
+                                             @ViewBuilder content: () -> Content) -> some View {
+        Menu {
             content()
+        } label: {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title.uppercased())
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                HStack(spacing: 4) {
+                    Text(value)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color(.secondarySystemBackground))
+            )
         }
+        .buttonStyle(.plain)
     }
 
     /// Largest rectangle of the chosen aspect that fits the canvas, with padding.
@@ -140,9 +174,10 @@ struct EditorView: View {
         }
     }
 
-    @MainActor private func exportImage() {
+    /// Rasterizes the current crop + grid at the on-screen frame size.
+    @MainActor private func renderedImage() -> UIImage? {
         let size = cropSize(in: availableSize)
-        guard size.width > 0 else { return }
+        guard size.width > 0 else { return nil }
         let content = CroppedGridView(image: image,
                                       frameSize: size,
                                       scale: steadyScale,
@@ -151,9 +186,30 @@ struct EditorView: View {
                                       lineColor: lineColor.color)
         let renderer = ImageRenderer(content: content)
         renderer.scale = 3
-        if let rendered = renderer.uiImage {
-            shareImage = rendered
-            isSharing = true
+        return renderer.uiImage
+    }
+
+    private func exportImage() {
+        if let rendered = renderedImage() {
+            shareItem = ShareItem(image: rendered)
+        }
+    }
+
+    private func save() {
+        guard let rendered = renderedImage() else { return }
+        isSaving = true
+        Task {
+            let result = await saveImageToPhotos(rendered)
+            isSaving = false
+            switch result {
+            case .success:
+                saveOutcome = SaveOutcome(title: "Saved",
+                                          message: "Your gridded image was added to Photos.")
+            case .failure(let error):
+                saveOutcome = SaveOutcome(title: "Couldn’t Save",
+                                          message: error.localizedDescription)
+            }
+            showSaveOutcome = true
         }
     }
 }

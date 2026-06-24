@@ -1,4 +1,5 @@
 import SwiftUI
+import Photos
 
 // MARK: - Options
 
@@ -130,6 +131,14 @@ extension UIImage {
     }
 }
 
+/// Identifiable wrapper so the export image can drive `.sheet(item:)`, which
+/// hands the value into the sheet atomically (avoids the first-present-is-blank
+/// race you get with `.sheet(isPresented:)` plus a separate state value).
+struct ShareItem: Identifiable {
+    let id = UUID()
+    let image: UIImage
+}
+
 /// Wraps UIActivityViewController so the user can save to Photos or share.
 struct ShareSheet: UIViewControllerRepresentable {
     let items: [Any]
@@ -139,4 +148,39 @@ struct ShareSheet: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
+}
+
+// MARK: - Saving to Photos
+
+/// Title + message for the post-save alert.
+struct SaveOutcome {
+    let title: String
+    let message: String
+}
+
+enum PhotoSaveError: LocalizedError {
+    case notAuthorized
+
+    var errorDescription: String? {
+        switch self {
+        case .notAuthorized:
+            return "Photos access was denied. Enable it in Settings → Grid Sketch to save images."
+        }
+    }
+}
+
+/// Requests add-only access and writes the image to the photo library.
+func saveImageToPhotos(_ image: UIImage) async -> Result<Void, Error> {
+    let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+    guard status == .authorized || status == .limited else {
+        return .failure(PhotoSaveError.notAuthorized)
+    }
+    do {
+        try await PHPhotoLibrary.shared().performChanges {
+            PHAssetCreationRequest.creationRequestForAsset(from: image)
+        }
+        return .success(())
+    } catch {
+        return .failure(error)
+    }
 }
